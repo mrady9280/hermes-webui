@@ -742,6 +742,7 @@ def _prune_expired_sessions():
 def verify_session(cookie_value: str) -> bool:
     """Verify a signed session cookie. Returns True if valid and not expired."""
     if not cookie_value or '.' not in cookie_value:
+        logger.warning("AUTH-DIAG: reject malformed cookie (len=%s)", len(cookie_value or ''))
         return False
     _prune_expired_sessions()  # lazy cleanup on every verification attempt
     token, sig = cookie_value.rsplit('.', 1)
@@ -753,10 +754,12 @@ def verify_session(cookie_value: str) -> bool:
         len(sig) == 32 and hmac.compare_digest(sig, full_sig[:32])
     )
     if not valid:
+        logger.warning("AUTH-DIAG: signature mismatch token=%s siglen=%d", token[:10], len(sig))
         return False
     with _SESSIONS_LOCK:
         expiry = _session_expiry(_sessions.get(token))
         if expiry is None or time.time() > expiry:
+            logger.warning("AUTH-DIAG: token not in store/expired token=%s expiry=%s store_size=%d", token[:10], expiry, len(_sessions))
             _sessions.pop(token, None)
             _save_sessions(_sessions)
             return False
