@@ -17161,6 +17161,43 @@ def reconciled_state_db_messages_for_session(
     )
 
 
+def projected_session_activity(sid: str) -> dict | None:
+    """Cheap activity probe for a projected CLI/agent session: message count +
+    last-write timestamp from the agent state.db, without loading any
+    transcript. None when the session has no messages on record (unknown or
+    deleted). Powers the projected-session SSE stream (``/api/sessions/<sid>/events``
+    fallback): the stream polls this per tick and emits ``session_updated``
+    when the tuple changes, so external clients get push for sessions the
+    WebUI never hosted instead of polling the detail endpoint."""
+    import os, sqlite3
+    from contextlib import closing
+    from api.config import HOME
+    try:
+        from api.profiles import get_active_hermes_home
+        hermes_home = Path(get_active_hermes_home()).expanduser().resolve()
+    except Exception:
+        hermes_home = Path(os.getenv('HERMES_HOME', str(HOME / '.hermes'))).expanduser().resolve()
+    db_path = hermes_home / 'state.db'
+    if not db_path.exists():
+        return None
+    try:
+        with closing(open_state_db_readonly(db_path)) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*), MAX(timestamp) FROM messages WHERE session_id = ?",
+                (str(sid),),
+            ).fetchone()
+    except Exception:
+        return None
+    count = int(row[0] or 0)
+    if count <= 0:
+        return None
+    try:
+        last_ts = float(row[1] or 0.0)
+    except (TypeError, ValueError):
+        last_ts = 0.0
+    return {"message_count": count, "last_message_at": last_ts}
+
+
 def get_cli_session_messages(sid, *, profile=None) -> list:
     """Read messages for a single CLI/external-agent session.
 

@@ -25211,12 +25211,67 @@ def _handle_sse_stream(handler, parsed):
     return True
 
 
+def _handle_projected_session_events_stream(handler, parsed, session_id):
+    """SSE for projected (CLI/cron/subagent) sessions.
+
+    These sessions have no live Session object server-side (the WebUI never
+    hosted their conversation loop — the agent framework writes their
+    transcripts to state.db directly), so there is no run journal to replay.
+    Instead, watch the session's state.db transcript and push
+    ``session_updated`` whenever it grows (message_count / last_message_at
+    change). Clients refetch the transcript tail on each event — the same
+    refresh-on-event contract as the run-journal variant. Ends with
+    ``session_deleted`` if the session's rows disappear.
+    """
+    import time as _time
+    from api.models import projected_session_activity
+
+    current = projected_session_activity(session_id)
+    if current is None:
+        return j(handler, {"error": "Session not found"}, status=404)
+
+    handler.send_response(200)
+    handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+    handler.send_header('Cache-Control', 'no-cache')
+    handler.send_header('X-Accel-Buffering', 'no')
+    end_sse_headers(handler)
+    _sse_set_write_deadline(handler)
+
+    from api.streaming import _sse
+
+    last = dict(current)
+    _sse(handler, "session_updated", {"session_id": session_id, **current})
+    try:
+        last_beat = _time.monotonic()
+        while True:
+            _time.sleep(1.0)
+            fresh = projected_session_activity(session_id)
+            if fresh is None:
+                _sse(handler, "session_deleted", {"session_id": session_id})
+                return True
+            if fresh != last:
+                _sse(handler, "session_updated", {"session_id": session_id, **fresh})
+                last = fresh
+                last_beat = _time.monotonic()
+            elif _time.monotonic() - last_beat >= _SSE_HEARTBEAT_INTERVAL_SECONDS:
+                _sse_keepalive(handler)
+                last_beat = _time.monotonic()
+    except _CLIENT_DISCONNECT_ERRORS:
+        pass
+    return True
+
+
 def _handle_session_run_journal_stream_for_session(handler, parsed, session_id):
     if not _session_id_visible_to_request_profile(handler, session_id):
         return True
     try:
         session = get_session(session_id, metadata_only=True)
     except KeyError:
+        # Projected session (CLI/cron/subagent): get_session only resolves
+        # WebUI-hosted sessions here. Fall back to the state.db activity
+        # stream so external clients can subscribe to these like any other.
+        if _lookup_cli_session_metadata(session_id, all_profiles=True):
+            return _handle_projected_session_events_stream(handler, parsed, session_id)
         return j(handler, {"error": "Session not found"}, status=404)
 
     # Parse the resume cursor and baseline the journal BEFORE committing SSE headers
