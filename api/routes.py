@@ -18746,6 +18746,9 @@ def handle_get(handler, parsed) -> bool:
             return bad(handler, "Missing session_id")
         return j(handler, {"yolo_enabled": is_session_yolo_enabled(sid)})
 
+    if parsed.path == "/api/usage/plan":
+        return _handle_plan_usage(handler)
+
     if parsed.path == "/api/session/usage":
         sid = parse_qs(parsed.query).get("session_id", [""])[0]
         if not sid:
@@ -25209,6 +25212,94 @@ def _handle_sse_stream(handler, parsed):
             except Exception:
                 pass
     return True
+
+
+# ── Coding-plan usage proxy (z.ai GLM Coding Plan) ─────────────────────────────
+# The iOS client's network policy forbids public hosts, so the server fetches
+# the plan meters on its behalf. Uses the same undocumented monitor endpoint
+# the z.ai subscription dashboard uses (stable in practice, consumed by
+# CodexBar / community tools): GET /api/monitor/usage/quota/limit, Bearer key.
+_PLAN_USAGE_CACHE = {"ts": 0.0, "payload": None}
+_PLAN_USAGE_TTL_SECONDS = 60.0
+
+
+def _coding_plan_api_key() -> str:
+    """Coding-plan API key: process env first, then ~/.hermes/.env (the same
+    store Hermes core's zai overlay reads)."""
+    import os
+    for name in ("ZAI_API_KEY", "GLM_API_KEY", "Z_AI_API_KEY"):
+        v = os.getenv(name, "").strip()
+        if v:
+            return v
+    try:
+        env_path = Path.home() / ".hermes" / ".env"
+        if env_path.exists():
+            for line in env_path.read_text().splitlines():
+                if "=" not in line or line.strip().startswith("#"):
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() in ("ZAI_API_KEY", "GLM_API_KEY", "Z_AI_API_KEY"):
+                    v = v.strip().strip('"').strip("'")
+                    if v:
+                        return v
+    except Exception:
+        logger.debug("Failed reading ~/.hermes/.env for coding-plan key", exc_info=True)
+    return ""
+
+
+def _handle_plan_usage(handler):
+    import time as _time, urllib.request
+
+    now = _time.time()
+    if _PLAN_USAGE_CACHE["payload"] is not None and now - _PLAN_USAGE_CACHE["ts"] < _PLAN_USAGE_TTL_SECONDS:
+        return j(handler, _PLAN_USAGE_CACHE["payload"])
+
+    key = _coding_plan_api_key()
+    if not key:
+        return j(handler, {"unavailable": "no-credentials"})
+
+    try:
+        req = urllib.request.Request(
+            "https://api.z.ai/api/monitor/usage/quota/limit",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:
+        logger.debug("Coding-plan usage fetch failed", exc_info=True)
+        return j(handler, {"unavailable": f"fetch-failed: {type(exc).__name__}"})
+
+    if not body.get("success"):
+        # A valid key without an active Coding Plan lands here (verified live).
+        return j(handler, {"unavailable": "no-subscription"})
+
+    data = body.get("data") or {}
+    windows = []
+    for lim in data.get("limits") or []:
+        ltype = str(lim.get("type") or "")
+        unit = lim.get("unit")
+        if ltype in ("TOKENS_LIMIT", "CREDIT_LIMIT") and unit in (3, 6):
+            try:
+                total = float(lim.get("usage") or 0)
+                used = float(lim.get("currentValue") or 0)
+            except (TypeError, ValueError):
+                continue
+            windows.append({
+                "kind": "5h" if unit == 3 else "weekly",
+                "used": used,
+                "total": total,
+                "percentage": lim.get("percentage"),
+                "next_reset": lim.get("nextResetTime"),  # epoch ms
+            })
+
+    payload = {
+        "plan": data.get("level"),
+        "windows": windows,
+        "fetched_at": _time.time(),
+    }
+    _PLAN_USAGE_CACHE["ts"] = now
+    _PLAN_USAGE_CACHE["payload"] = payload
+    return j(handler, payload)
 
 
 def _handle_projected_session_events_stream(handler, parsed, session_id):
