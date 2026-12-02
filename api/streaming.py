@@ -13392,18 +13392,121 @@ def _last_resort_sync_from_core(session, stream_id, agent_lock):
         )
 
 
-def _session_db_is_open(session_db) -> bool:
-    """True when *session_db* still has a live sqlite connection.
+_NO_RELEASE_FIELD = object()
 
-    SessionDB.close() sets ``_conn = None``. Subagents capture the parent's
-    SessionDB object by reference at spawn time (delegate_tool), so closing
-    that object mid-parent-turn makes every subsequent child
-    ``append_message`` fail with
-    ``'NoneType' object has no attribute 'execute'``.
+
+def _session_db_is_open(session_db) -> bool:
+    """Recognize the lifecycle of legacy SessionDB and newer Agent handles.
+
+    The newer SessionDB shim has no ``_conn``: it owns a Persistence handle
+    in ``_store`` until close. Persistence itself retains its release callback
+    until close. Neither exposes a public is-open flag; inspect only these
+    lifecycle fields, without probing ``ready`` or opening a lazy backend.
+    Misclassifying a live handle closes storage still borrowed by the Agent,
+    its compressor and background consumers (#9149, #6143).
     """
     if session_db is None:
         return False
+    if isinstance(getattr(session_db, "_closed", None), bool):
+        store = getattr(session_db, "_store", None)
+        if session_db._closed or store is None:
+            return False
+        # A shim whose own Persistence handle was released (``_release``
+        # cleared) fails every call: treat it as closed. A store without that
+        # field keeps the answer above.
+        try:
+            release = getattr(store, "_release", _NO_RELEASE_FIELD)
+        except Exception:
+            return True
+        return release is _NO_RELEASE_FIELD or callable(release)
+    if hasattr(session_db, "_release"):
+        return callable(session_db._release)
     return getattr(session_db, "_conn", None) is not None
+
+
+# Set on a cached agent whose context-engine rebind failed, so a later turn
+# that keeps the (still open) adopted handle retries the hook (#9150).
+_BIND_FAILED_ATTR = "_webui_context_engine_bind_failed"
+_BIND_WARNED_ATTR = "_webui_context_engine_bind_warned"
+
+# Serializes the one-shot claim of a per-agent flag. The flag lives on the
+# agent object, so ``dict.setdefault`` does not apply; without a lock two
+# concurrent failing turns for the same agent (different request threads)
+# could both observe the flag unset and log the same failure twice.
+_BIND_FLAG_CLAIM_LOCK = threading.Lock()
+
+
+def _set_agent_flag(agent, name, value):
+    try:
+        setattr(agent, name, value)
+    except Exception:
+        pass  # best-effort bookkeeping; never fail the turn over it
+
+
+def _claim_agent_flag(agent, name):
+    """Atomically claim a one-shot per-agent flag; True only for the winner."""
+    with _BIND_FLAG_CLAIM_LOCK:
+        if getattr(agent, name, False) is True:
+            return False
+        _set_agent_flag(agent, name, True)
+        return True
+
+
+def _call_bind_session_state(bind, session_db, session_id, bind_kwargs):
+    """Call the hook the way the Agent's reset path and master do: the first
+    two arguments positional.
+
+    There is deliberately no retry in another calling convention. A TypeError
+    can come from inside a hook after it changed state, and nothing outside the
+    call can tell that apart from a refused call for every kind of callable
+    (decorated, partial, native), so a retry could run the hook twice. A hook
+    that refuses the positional call fails like any other hook: logged, and
+    retried on the next cached turn.
+    """
+    bind(session_db, session_id, **bind_kwargs)
+
+
+def _rebind_context_engine_session(agent, session_db):
+    """Best-effort ``bind_session_state`` of a cached agent's context engine.
+
+    ``persistence`` is forwarded only to hooks that accept it. A failure
+    (``Exception`` only) is logged and the turn continues; it is remembered
+    on the agent so the next cached turn retries even when it keeps the open
+    handle, and the first failure per agent is logged once at WARNING.
+    """
+    compressor = getattr(agent, "context_compressor", None)
+    bind = getattr(compressor, "bind_session_state", None)
+    if callable(bind):
+        try:
+            bind_kwargs = {}
+            if _supports_kwarg(bind, "persistence"):
+                bind_kwargs["persistence"] = getattr(agent, "persistence", None)
+            _call_bind_session_state(
+                bind, session_db, getattr(agent, "session_id", ""), bind_kwargs
+            )
+        except Exception as exc:
+            # One WARNING per agent, and the traceback only alongside it: a
+            # hook that keeps failing is retried every cached turn, so logging
+            # ``exc_info`` unconditionally repeats the same traceback forever.
+            first_failure = _claim_agent_flag(agent, _BIND_WARNED_ATTR)
+            if first_failure:
+                logger.warning(
+                    "context engine bind_session_state during cached adoption "
+                    "failed (%s); retrying on the next cached turn",
+                    type(exc).__name__,
+                )
+            logger.debug(
+                "context engine bind_session_state during cached adoption "
+                "failed (%s: %s)",
+                type(exc).__name__,
+                exc,
+                exc_info=first_failure,
+            )
+            _set_agent_flag(agent, _BIND_FAILED_ATTR, True)
+            return False
+    if getattr(agent, _BIND_FAILED_ATTR, False) is True:
+        _set_agent_flag(agent, _BIND_FAILED_ATTR, False)
+    return True
 
 
 def _adopt_session_db_for_cached_agent(agent, new_session_db):
@@ -13438,6 +13541,10 @@ def _adopt_session_db_for_cached_agent(agent, new_session_db):
                 "Failed to close unused session_db handle in adopt helper",
                 exc_info=True,
             )
+        if getattr(agent, _BIND_FAILED_ATTR, False) is True:
+            # The last rebind failed while this handle stayed open: retry it,
+            # or the context engine stays on the replaced, closed handle.
+            _rebind_context_engine_session(agent, existing)
         return existing
     if existing is not None:
         try:
@@ -13448,6 +13555,15 @@ def _adopt_session_db_for_cached_agent(agent, new_session_db):
                 exc_info=True,
             )
     agent._session_db = new_session_db
+    if hasattr(agent, "persistence"):
+        # New Agent versions borrow the shim's underlying interface at init;
+        # replacing only _session_db leaves turn admission on the closed one.
+        agent.persistence = (
+            new_session_db if hasattr(new_session_db, "_release")
+            else getattr(new_session_db, "_store", None)
+        )
+    # The Agent handles above already point at the live adopted handle.
+    _rebind_context_engine_session(agent, new_session_db)
     return new_session_db
 
 
